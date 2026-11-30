@@ -1,5 +1,7 @@
 APP=tmpfile
 IMAGE=proxyxai/tmpfile
+# Deployment images are always linux/amd64, even when built on an arm64 Mac.
+PLATFORM ?= linux/amd64
 VERSION?=rust
 SANITIZED_VERSION:=$(subst :,-,$(VERSION))
 TOOLCHAIN?=stable
@@ -145,13 +147,13 @@ release-check: fmt-check test clippy-ci audit pages-check nginx-check
 # ============================================================
 
 docker-build:
-	docker build --pull -f api/Dockerfile -t $(IMAGE):$(SANITIZED_VERSION) .
+	docker build --platform $(PLATFORM) --pull -f api/Dockerfile -t $(IMAGE):$(SANITIZED_VERSION) .
 
 docker-push: docker-build
 	docker push $(IMAGE):$(SANITIZED_VERSION)
 
 docker-test:
-	docker build --pull -f api/Dockerfile -t $(IMAGE):$(SANITIZED_VERSION)-test .
+	docker build --platform $(PLATFORM) --pull -f api/Dockerfile -t $(IMAGE):$(SANITIZED_VERSION)-test .
 
 docker-test-push: docker-test
 	docker push $(IMAGE):$(SANITIZED_VERSION)-test
