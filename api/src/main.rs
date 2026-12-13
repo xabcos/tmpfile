@@ -57,7 +57,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         info!("API authentication enabled");
     }
 
-    let server = Arc::new(FileServer::new(config.clone()).await?);
+    let server = Arc::new(FileServer::new(config).await?);
 
     server.initialize_storage().await?;
 
@@ -65,14 +65,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         warn!("Startup cleanup encountered errors: {}", e);
     }
 
-    let cleanup_server = server.clone();
-    std::mem::drop(tokio::spawn(async move {
-        FileServer::cleanup_worker(cleanup_server).await;
-    }));
+    tokio::spawn(FileServer::cleanup_worker(Arc::clone(&server)));
 
+    let addr: std::net::SocketAddr = server.config.listen_addr.parse()?;
     let app = build_app(server);
 
-    let addr: std::net::SocketAddr = config.listen_addr.parse()?;
     // Downloads stream from disk after the headers are flushed. Without
     // TCP_NODELAY, Nagle holds each small body until the peer's delayed ACK.
     let listener = tokio::net::TcpListener::bind(addr).await?.tap_io(|tcp| {

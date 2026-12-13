@@ -123,9 +123,9 @@ impl MemoryStore {
             }
         }
 
-        let (paginated, total) = sort_and_paginate_files(all_files, offset, limit, sort_by, desc);
-
-        Ok((paginated, total))
+        Ok(sort_and_paginate_files(
+            all_files, offset, limit, sort_by, desc,
+        ))
     }
 }
 

@@ -121,6 +121,7 @@ jobs:
         pull: true
         push: true
         platforms: linux/amd64
+        labels: org.opencontainers.image.revision=${{ github.sha }}
         tags: |
           ${{ secrets.DOCKER_HUB_USERNAME }}/${{ env.REPO_NAME }}:${{ env.BRANCH_NAME }}-rust
           ${{ secrets.DOCKER_HUB_USERNAME }}/${{ env.REPO_NAME }}:${{ env.BRANCH_NAME }}-${{ env.CI_DATE }}-rust
@@ -154,5 +155,3 @@ jobs:
           cd /home/ywgx/1/${{ env.REPO_NAME }}
           docker-compose -f docker-compose.yml pull
           docker-compose -f docker-compose.yml up -d
-          docker image prune --all --force
-          docker system prune -a -f

@@ -207,9 +207,7 @@ impl FileServer {
 
                 if self.get_file_path(token, &metadata.extension)? != path {
                     info!("Found duplicate orphaned file: {:?}", path);
-                    let size = fs::metadata(&path).await?.len();
-                    fs::remove_file(&path).await?;
-                    return Ok((true, i64::try_from(size).unwrap_or(i64::MAX)));
+                    return remove_startup_artifact(&path).await;
                 }
 
                 // A crash can occur after the raw PUT is linked into place but
@@ -247,14 +245,7 @@ impl FileServer {
             }
             Err(AppError::NotFound(_)) => {
                 info!("Found orphaned file (no metadata): {:?}", path);
-                let metadata = fs::metadata(&path).await.map_err(|e| {
-                    AppError::InternalServerError(format!("Failed to get file metadata: {e}"))
-                })?;
-                let size = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
-                fs::remove_file(&path).await.map_err(|e| {
-                    AppError::InternalServerError(format!("Failed to remove orphaned file: {e}"))
-                })?;
-                Ok((true, size))
+                remove_startup_artifact(&path).await
             }
             Err(err) => {
                 error!("Failed to load metadata for {}: {}", token, err);
@@ -311,9 +302,9 @@ impl FileServer {
         &self,
         token: &str,
         field: Field<'_>,
-        filename: &str,
+        filename: String,
     ) -> AppResult<FileMetadata> {
-        let extension = sanitized_extension(filename).unwrap_or_default();
+        let extension = sanitized_extension(&filename).unwrap_or_default();
         let full_path = self.get_file_path(token, &extension)?;
         let partial_path = self.get_partial_path(token)?;
 
@@ -365,7 +356,7 @@ impl FileServer {
                     full_path.display()
                 ))
             })?;
-        let committed_file = PendingFile::new(full_path.clone());
+        let committed_file = PendingFile::new(full_path);
 
         fs::remove_file(&partial_path).await.map_err(|err| {
             AppError::InternalServerError(format!(
@@ -376,7 +367,7 @@ impl FileServer {
         partial_file.persist();
         let is_image = is_image_extension(&extension);
         let metadata = FileMetadata {
-            original_name: filename.to_string(),
+            original_name: filename,
             size,
             extension,
             is_video_ticket: false,
@@ -678,7 +669,7 @@ async fn remove_startup_artifact(path: &Path) -> AppResult<(bool, i64)> {
             path.display()
         )));
     }
-    info!("Removed incomplete upload artifact: {:?}", path);
+    info!("Removed stale upload artifact: {:?}", path);
     Ok((true, size))
 }
 
@@ -715,7 +706,7 @@ fn sanitized_extension(filename: &str) -> Option<String> {
 
 fn is_image_extension(extension: &str) -> bool {
     matches!(
-        extension.to_ascii_lowercase().as_str(),
+        extension,
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" | "svg" | "ico" | "bmp"
     )
 }

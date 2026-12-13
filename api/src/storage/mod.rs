@@ -117,15 +117,15 @@ fn sort_and_paginate_files(
     };
 
     let end = offset.saturating_add(limit).min(total);
+    // Partition at both page boundaries. Deep pages need only their own
+    // entries sorted, even when the requested range reaches the last file.
     if end < total {
-        // Only the requested prefix needs ordering. Selection is linear on
-        // average and avoids sorting the complete store for the common early
-        // pages of a listing.
-        files.select_nth_unstable_by(end - 1, &mut compare);
-        files[..end].sort_unstable_by(compare);
-    } else {
-        files.sort_unstable_by(compare);
+        files.select_nth_unstable_by(end, &mut compare);
     }
+    if offset > 0 {
+        files[..end].select_nth_unstable_by(offset, &mut compare);
+    }
+    files[offset..end].sort_unstable_by(compare);
 
     let page = files.into_iter().skip(offset).take(end - offset).collect();
     (page, total)
@@ -151,6 +151,28 @@ mod tests {
                 download_limit: 0,
             },
         )
+    }
+
+    #[test]
+    fn deep_pages_match_the_sorted_slice_with_ties() {
+        let files = (0..57)
+            .rev()
+            .map(|n| stored_file(&format!("{n:02}"), "file", n % 4, n))
+            .collect::<Vec<_>>();
+        let mut expected = files.clone();
+        expected.sort_by_key(|(token, meta)| (std::cmp::Reverse(meta.size), token.clone()));
+        for offset in [0, 1, 24, 50, 56, 57] {
+            let (page, total) =
+                sort_and_paginate_files(files.clone(), offset, 10, FileSort::Size, true);
+            assert_eq!(total, expected.len());
+            assert!(
+                page.iter().map(|item| &item.0).eq(expected
+                    .iter()
+                    .skip(offset)
+                    .take(10)
+                    .map(|item| &item.0))
+            );
+        }
     }
 
     #[test]

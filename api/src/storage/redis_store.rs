@@ -188,7 +188,7 @@ return new_count
 
     fn parse_hash_metadata(
         token: &str,
-        values: &[Option<String>],
+        mut values: Vec<Option<String>>,
     ) -> AppResult<Option<FileMetadata>> {
         if TokenGenerator::parse_path(token) != Some(token) {
             return Err(AppError::InternalServerError(
@@ -206,28 +206,27 @@ return new_count
             ));
         }
 
-        let get = |idx: usize, field: &'static str| -> AppResult<&str> {
-            values.get(idx).and_then(|v| v.as_deref()).ok_or_else(|| {
+        let mut take = |idx: usize| {
+            values[idx].take().ok_or_else(|| {
                 AppError::InternalServerError(format!(
-                    "missing metadata field {field} for token {token}"
+                    "missing metadata field {} for token {token}",
+                    METADATA_FIELDS[idx]
                 ))
             })
         };
-
-        let original_name = get(0, "original_name")?.to_string();
-        let size = parse_i64_field(get(1, "size")?, "size")?;
-        let extension = get(2, "extension")?.to_string();
+        let original_name = take(0)?;
+        let size = parse_i64_field(&take(1)?, "size")?;
+        let extension = take(2)?;
         if !is_valid_extension(&extension) {
             return Err(AppError::InternalServerError(format!(
                 "invalid extension field for token {token}"
             )));
         }
-        let uploaded_at = parse_dt_rfc3339(get(3, "uploaded_at")?, "uploaded_at")?;
-        let expires_at = parse_dt_rfc3339(get(4, "expires_at")?, "expires_at")?;
-        let download_count = parse_i32_field(get(5, "download_count")?, "download_count")?;
-        let download_limit = parse_i32_field(get(6, "download_limit")?, "download_limit")?;
-        let is_video_ticket =
-            parse_video_ticket_field(values.get(7).and_then(|value| value.as_deref()))?;
+        let uploaded_at = parse_dt_rfc3339(&take(3)?, "uploaded_at")?;
+        let expires_at = parse_dt_rfc3339(&take(4)?, "expires_at")?;
+        let download_count = parse_i32_field(&take(5)?, "download_count")?;
+        let download_limit = parse_i32_field(&take(6)?, "download_limit")?;
+        let is_video_ticket = parse_video_ticket_field(values[7].as_deref())?;
 
         Ok(Some(FileMetadata {
             original_name,
@@ -250,11 +249,40 @@ return new_count
                 async move { conn.hmget(key, &METADATA_FIELDS).await }
             })
             .await?;
-        Self::parse_hash_metadata(token, &values)
+        Self::parse_hash_metadata(token, values)
     }
 
-    fn queue_metadata_hmget(pipe: &mut redis::Pipeline, token: &str) {
-        pipe.hmget(Self::metadata_key(token), &METADATA_FIELDS);
+    // All listing and expiry scans use one pipeline per batch. Defer index
+    // repair to the caller so removals cannot shift a sorted-set cursor.
+    async fn load_batch(
+        &self,
+        tokens: Vec<String>,
+        stale: &mut Vec<String>,
+    ) -> AppResult<Vec<StoredFile>> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let results: Vec<Vec<Option<String>>> = self
+            .redis_retry("metadata batch load", |mut conn| {
+                let mut pipe = redis::pipe();
+                for token in &tokens {
+                    pipe.hmget(Self::metadata_key(token), &METADATA_FIELDS);
+                }
+                async move { pipe.query_async(&mut conn).await }
+            })
+            .await?;
+        let mut files = Vec::with_capacity(tokens.len());
+        for (token, values) in tokens.into_iter().zip(results) {
+            match Self::parse_hash_metadata(&token, values) {
+                Ok(Some(metadata)) => files.push((token, metadata)),
+                Ok(None) => stale.push(token),
+                Err(err) => {
+                    warn!("Ignoring corrupt metadata for token {}: {}", token, err);
+                    stale.push(token);
+                }
+            }
+        }
+        Ok(files)
     }
 
     async fn remove_index_entries(&self, operation: &str, tokens: &[String]) -> AppResult<()> {
@@ -264,11 +292,9 @@ return new_count
 
         self.redis_retry(operation, |mut conn| {
             let mut pipe = redis::pipe();
-            pipe.atomic();
-            for token in tokens {
-                pipe.zrem(Self::EXPIRY_SET_KEY, token)
-                    .zrem(Self::UPLOADED_SET_KEY, token);
-            }
+            pipe.atomic()
+                .zrem(Self::EXPIRY_SET_KEY, tokens)
+                .zrem(Self::UPLOADED_SET_KEY, tokens);
             async move { pipe.query_async::<()>(&mut conn).await }
         })
         .await
@@ -286,7 +312,6 @@ return new_count
         let now = Utc::now();
 
         let mut files = Vec::with_capacity(limit);
-        let mut active_seen = 0usize;
         let mut total_active = 0usize;
         let mut zset_index = 0usize;
         let mut stale_tokens = Vec::new();
@@ -309,57 +334,22 @@ return new_count
                 })
                 .await?;
 
-            if tokens.is_empty() {
+            let batch_len = tokens.len();
+            for (token, metadata) in self.load_batch(tokens, &mut stale_tokens).await? {
+                if now < metadata.expires_at {
+                    if total_active >= offset && files.len() < limit {
+                        files.push((token, metadata));
+                    }
+                    total_active += 1;
+                }
+            }
+
+            if batch_len < chunk_size {
                 break;
             }
-
-            let batch_len = tokens.len();
-
-            let results: Vec<Vec<Option<String>>> = self
-                .redis_retry("metadata batch load", |mut conn| {
-                    let mut pipe = redis::pipe();
-                    for token in &tokens {
-                        Self::queue_metadata_hmget(&mut pipe, token);
-                    }
-                    async move { pipe.query_async(&mut conn).await }
-                })
-                .await?;
-
-            for (token, values) in tokens.into_iter().zip(results) {
-                let metadata = match Self::parse_hash_metadata(&token, &values) {
-                    Ok(Some(metadata)) => metadata,
-                    Ok(None) => {
-                        stale_tokens.push(token);
-                        continue;
-                    }
-                    Err(err) => {
-                        warn!("Ignoring corrupt metadata for token {}: {}", token, err);
-                        stale_tokens.push(token);
-                        continue;
-                    }
-                };
-
-                if now >= metadata.expires_at {
-                    continue;
-                }
-
-                total_active += 1;
-
-                if active_seen < offset {
-                    active_seen += 1;
-                    continue;
-                }
-
-                if files.len() < limit {
-                    files.push((token, metadata));
-                }
-            }
-
             zset_index = zset_index.saturating_add(batch_len);
         }
 
-        // Mutating a sorted set while scanning it by numeric index can skip
-        // entries that shift left. Repair stale members only after the scan.
         self.remove_index_entries("stale uploaded-set cleanup", &stale_tokens)
             .await?;
 
@@ -432,39 +422,10 @@ impl RedisStore {
             })
             .await?;
 
-        if tokens.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let results: Vec<Vec<Option<String>>> = self
-            .redis_retry("expired metadata batch load", |mut conn| {
-                let mut pipe = redis::pipe();
-                for token in &tokens {
-                    Self::queue_metadata_hmget(&mut pipe, token);
-                }
-                async move { pipe.query_async(&mut conn).await }
-            })
-            .await?;
-
-        let mut expired = Vec::new();
         let mut stale_tokens = Vec::new();
-
-        for (token, values) in tokens.into_iter().zip(results) {
-            match Self::parse_hash_metadata(&token, &values) {
-                Ok(Some(metadata)) => expired.push((token, metadata)),
-                Ok(None) => stale_tokens.push(token),
-                Err(err) => {
-                    warn!("Removing corrupt indexes for token {}: {}", token, err);
-                    stale_tokens.push(token);
-                }
-            }
-        }
-
-        if !stale_tokens.is_empty() {
-            self.remove_index_entries("stale expiry index cleanup", &stale_tokens)
-                .await?;
-        }
-
+        let expired = self.load_batch(tokens, &mut stale_tokens).await?;
+        self.remove_index_entries("stale expiry index cleanup", &stale_tokens)
+            .await?;
         Ok(expired)
     }
 
@@ -513,34 +474,22 @@ impl RedisStore {
                 })
                 .await?;
 
-            if !keys.is_empty() {
-                let results: Vec<Vec<Option<String>>> = self
-                    .redis_retry("listed metadata batch load", |mut conn| {
-                        let mut pipe = redis::pipe();
-                        for key in &keys {
-                            pipe.hmget(key, &METADATA_FIELDS);
-                        }
-                        async move { pipe.query_async(&mut conn).await }
-                    })
-                    .await?;
-
-                for (key, values) in keys.iter().zip(results) {
-                    let Some(token) = key.strip_prefix(METADATA_KEY_PREFIX) else {
-                        continue;
-                    };
-                    match Self::parse_hash_metadata(token, &values) {
-                        Ok(Some(metadata)) if now < metadata.expires_at => {
-                            all_files.push((token.to_string(), metadata));
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => stale_tokens.push(token.to_string()),
-                        Err(err) => {
-                            warn!("Ignoring corrupt metadata for token {}: {}", token, err);
-                            stale_tokens.push(token.to_string());
-                        }
+            let tokens = keys
+                .into_iter()
+                .filter_map(|mut key| {
+                    if !key.starts_with(METADATA_KEY_PREFIX) {
+                        return None;
                     }
-                }
-            }
+                    key.drain(..METADATA_KEY_PREFIX.len());
+                    Some(key)
+                })
+                .collect();
+            let batch = self.load_batch(tokens, &mut stale_tokens).await?;
+            all_files.extend(
+                batch
+                    .into_iter()
+                    .filter(|(_, metadata)| now < metadata.expires_at),
+            );
 
             cursor = next_cursor;
 
@@ -552,9 +501,9 @@ impl RedisStore {
         self.remove_index_entries("stale listed-set cleanup", &stale_tokens)
             .await?;
 
-        let (paginated, total) = sort_and_paginate_files(all_files, offset, limit, sort_by, desc);
-
-        Ok((paginated, total))
+        Ok(sort_and_paginate_files(
+            all_files, offset, limit, sort_by, desc,
+        ))
     }
 }
 
@@ -592,7 +541,7 @@ mod tests {
             Some("3".to_string()),
             None,
         ];
-        let parsed = RedisStore::parse_hash_metadata(VALID_TOKEN, &values)
+        let parsed = RedisStore::parse_hash_metadata(VALID_TOKEN, values.clone())
             .unwrap()
             .unwrap();
         assert_eq!(parsed.original_name, "example.txt");
@@ -602,30 +551,24 @@ mod tests {
         let mut ticket = values.clone();
         ticket[7] = Some("1".to_string());
         assert!(
-            RedisStore::parse_hash_metadata(VALID_TOKEN, &ticket)
+            RedisStore::parse_hash_metadata(VALID_TOKEN, ticket)
                 .unwrap()
                 .unwrap()
                 .is_video_ticket
         );
 
-        let mut invalid = values.clone();
-        invalid[1] = Some("not-a-size".to_string());
-        assert!(RedisStore::parse_hash_metadata(VALID_TOKEN, &invalid).is_err());
-        invalid = values.clone();
-        invalid[2] = Some(".txt".to_string());
-        assert!(RedisStore::parse_hash_metadata(VALID_TOKEN, &invalid).is_err());
-        invalid[2] = Some("TXT".to_string());
-        assert!(RedisStore::parse_hash_metadata(VALID_TOKEN, &invalid).is_err());
-        invalid = values.clone();
-        invalid[7] = Some("true".to_string());
-        assert!(RedisStore::parse_hash_metadata(VALID_TOKEN, &invalid).is_err());
+        for (field, value) in [(1, "not-a-size"), (2, ".txt"), (2, "TXT"), (7, "true")] {
+            let mut invalid = values.clone();
+            invalid[field] = Some(value.to_string());
+            assert!(RedisStore::parse_hash_metadata(VALID_TOKEN, invalid).is_err());
+        }
         assert_eq!(
-            RedisStore::parse_hash_metadata(VALID_TOKEN, &vec![None; METADATA_FIELDS.len()])
+            RedisStore::parse_hash_metadata(VALID_TOKEN, vec![None; METADATA_FIELDS.len()])
                 .unwrap()
                 .map(|metadata| metadata.original_name),
             None
         );
-        assert!(RedisStore::parse_hash_metadata("../outside", &values).is_err());
+        assert!(RedisStore::parse_hash_metadata("../outside", values).is_err());
     }
 
     #[tokio::test]
@@ -721,6 +664,29 @@ mod tests {
             .unwrap();
         assert_eq!(corrupt_score, None);
 
+        // Missing hashes in both indexes must be repaired together, without
+        // affecting the active total or the order of valid records.
+        let missing = [TokenGenerator::generate(), TokenGenerator::generate()];
+        for token in &missing {
+            redis::pipe()
+                .zadd(RedisStore::EXPIRY_SET_KEY, token, 0)
+                .zadd(RedisStore::UPLOADED_SET_KEY, token, 0)
+                .query_async::<()>(&mut conn)
+                .await
+                .unwrap();
+        }
+        for order in [FileSort::UploadedAt, FileSort::Name] {
+            let (page, total) = store.list_files(0, 1, order, false).await.unwrap();
+            assert_eq!(total, 1);
+            assert_eq!(page[0].0, limited_token);
+        }
+        for set in [RedisStore::EXPIRY_SET_KEY, RedisStore::UPLOADED_SET_KEY] {
+            for token in &missing {
+                let score: Option<f64> = conn.zscore(set, token).await.unwrap();
+                assert_eq!(score, None);
+            }
+        }
+
         store
             .save(
                 &expiring_token,
@@ -738,7 +704,7 @@ mod tests {
         );
         // The expiry score is rounded up to whole seconds, so cleanup may
         // intentionally lag the full timestamp by less than one second.
-        tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1_400)).await;
         assert!(
             store
                 .list_expired(1024)

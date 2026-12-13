@@ -213,32 +213,25 @@ pub async fn handle_upload(
             }
 
             let token = TokenGenerator::generate();
-            let metadata = server.save_file(&token, field, &filename).await?;
-
+            let metadata = server.save_file(&token, field, filename).await?;
             let base_url = request_base_url(&headers, server.config.public_base_url.as_deref());
-
-            let mut response = UploadResponse {
-                direct_link: download_url(&base_url, &token, &metadata.extension),
-                filename: metadata.original_name.clone(),
-                size: metadata.size,
-                token: token.clone(),
-                expires_at: metadata.expires_at,
-                expires_in: format_duration(server.config.file_expiration),
-                max_downloads: None,
-                remaining_downloads: None,
-            };
-
-            if metadata.download_limit > 0 {
-                response.max_downloads = Some(metadata.download_limit);
-                response.remaining_downloads = Some(metadata.download_limit);
-            }
+            let limit = (metadata.download_limit > 0).then_some(metadata.download_limit);
 
             info!(
                 "Uploaded: {} ({} bytes) -> {}",
                 metadata.original_name, metadata.size, token
             );
 
-            return Ok(Json(response));
+            return Ok(Json(UploadResponse {
+                direct_link: download_url(&base_url, &token, &metadata.extension),
+                filename: metadata.original_name,
+                size: metadata.size,
+                token,
+                expires_at: metadata.expires_at,
+                expires_in: format_duration(server.config.file_expiration),
+                max_downloads: limit,
+                remaining_downloads: limit,
+            }));
         }
     }
 
@@ -347,17 +340,9 @@ pub async fn handle_download(
         return Ok((headers, Body::empty()));
     }
 
-    let claim = server.store.claim_download(token).await?;
-
-    if matches!(claim, DownloadClaim::LimitReached) {
+    let DownloadClaim::Allowed { new_count } = server.store.claim_download(token).await? else {
         schedule_file_removal(server, token.to_string(), metadata);
         return Err(AppError::Gone("Download limit reached".to_string()));
-    }
-
-    let DownloadClaim::Allowed { new_count } = claim else {
-        return Err(AppError::InternalServerError(
-            "unexpected download claim result".to_string(),
-        ));
     };
 
     info!(

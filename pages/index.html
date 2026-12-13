@@ -340,6 +340,7 @@ window.addEventListener('load', () => {
 <script>
 const $ = id => document.getElementById(id);
 const MAX_CONCURRENT_UPLOADS = 3;
+const SUCCESS_DISPLAY_MS = 5000;
 const MAX_HISTORY_ITEMS = 512;
 const HISTORY_KEY = 'uploadHistory';
 const BYTE_UNITS = ['B', 'KB', 'MB', 'GB'];
@@ -413,9 +414,8 @@ const readHistory = () => {
 };
 
 let uploadHistory = readHistory();
-const uploadQueue = [];
-const queueItemEls = new Map();
-const activeQueueStatuses = new Set(['uploading', 'pending', 'error']);
+const pendingUploads = new Set();
+const pendingRenders = new Set();
 let renderQueuePending = false;
 let renderHistoryPending = false;
 let activeUploads = 0;
@@ -529,12 +529,15 @@ const cleanHistory = () => {
   saveHistory();
 };
 
-const scheduleRenderQueue = () => {
+// A progress event changes just one row, even for a large selection.
+const scheduleRenderQueue = item => {
+  pendingRenders.add(item);
   if (renderQueuePending) return;
   renderQueuePending = true;
   requestAnimationFrame(() => {
     renderQueuePending = false;
-    renderQueue();
+    for (const changed of pendingRenders) updateQueueElement(changed);
+    pendingRenders.clear();
   });
 };
 
@@ -551,16 +554,12 @@ const addToQueue = files => {
   const serverUrl = els.serverUrl.value.trim().replace(/\/+$/, '');
   const apiKey = els.apiKey.value.trim();
   for (const file of files) {
-    uploadQueue.push({
-      id: Date.now() + Math.random(),
-      file,
-      serverUrl,
-      apiKey,
-      status: 'pending',
-      progress: 0
-    });
+    // Rendering can pause in a background tab. Keep the File and API key
+    // on the request only, never on a row waiting for the next frame.
+    const item = {name: file.name, size: file.size, status: 'pending', progress: 0};
+    pendingUploads.add({file, serverUrl, apiKey, item});
+    scheduleRenderQueue(item);
   }
-  scheduleRenderQueue();
   processQueue();
 };
 
@@ -574,20 +573,29 @@ const createQueueElement = item => {
     </div>
     <div class="file-item-status"></div>
     <div class="file-progress"><div class="file-progress-bar"></div></div>`;
-  el.querySelector('.file-item-name').textContent = item.file.name;
-  el.querySelector('.file-item-size').textContent = formatBytes(item.file.size);
+  el.querySelector('.file-item-name').textContent = item.name;
+  el.querySelector('.file-item-size').textContent = formatBytes(item.size);
   el.refs = {
     status: el.querySelector('.file-item-status'),
     progress: el.querySelector('.file-progress-bar'),
     link: null
   };
-  queueItemEls.set(item.id, el);
   els.fileList.appendChild(el);
+  els.uploadQueue.classList.add('show');
   return el;
 };
 
+const removeCompletedUpload = item => {
+  pendingRenders.delete(item);
+  item.el?.remove();
+  if (!els.fileList.childElementCount) els.uploadQueue.classList.remove('show');
+};
+
 const updateQueueElement = item => {
-  const el = queueItemEls.get(item.id) || createQueueElement(item);
+  // Timers can also be throttled when a tab is hidden.
+  if (item.status === 'success' && Date.now() >= item.removeAt) return removeCompletedUpload(item);
+  item.el ??= createQueueElement(item);
+  const {el} = item;
   const progress = Math.max(0, Math.min(100, item.progress || 0));
   el.refs.status.className = `file-item-status ${item.status}`;
   el.refs.status.textContent = getStatusText(item, progress);
@@ -604,52 +612,26 @@ const updateQueueElement = item => {
   }
 };
 
-const renderQueue = () => {
-  const now = Date.now();
-  const activeItems = uploadQueue.filter(
-    item => activeQueueStatuses.has(item.status) ||
-    (item.status === 'success' && now - item.completedAt < 5000)
-  );
-
-  els.uploadQueue.classList.toggle('show', activeItems.length > 0);
-  if (!activeItems.length) {
-    els.fileList.replaceChildren();
-    queueItemEls.clear();
-    return;
-  }
-
-  const activeIds = new Set(activeItems.map(item => item.id));
-  for (const [id, el] of queueItemEls) {
-    if (!activeIds.has(id)) {
-      el.remove();
-      queueItemEls.delete(id);
-    }
-  }
-
-  activeItems.forEach(updateQueueElement);
-};
-
-const uploadFile = async (queueItem) => {
-  const {serverUrl, apiKey} = queueItem;
+const uploadFile = async ({file, serverUrl, apiKey, item}) => {
   if (!serverUrl) {
-    Object.assign(queueItem, {status: 'error', error: 'Server URL required'});
-    scheduleRenderQueue();
+    Object.assign(item, {status: 'error', error: 'Server URL required'});
+    scheduleRenderQueue(item);
     return;
   }
 
   const formData = new FormData();
-  formData.append('file', queueItem.file);
+  formData.append('file', file);
 
-  queueItem.status = 'uploading';
-  scheduleRenderQueue();
+  item.status = 'uploading';
+  scheduleRenderQueue(item);
 
   try {
     const xhr = new XMLHttpRequest();
 
     xhr.upload.onprogress = e => {
       if (e.lengthComputable) {
-        queueItem.progress = e.loaded / e.total * 100;
-        scheduleRenderQueue();
+        item.progress = e.loaded / e.total * 100;
+        scheduleRenderQueue(item);
       }
     };
 
@@ -679,43 +661,37 @@ const uploadFile = async (queueItem) => {
     const directLink = normalizeDirectLink(response.direct_link, serverUrl);
     if (!directLink) throw new Error('Invalid download link');
 
-    Object.assign(queueItem, {
+    Object.assign(item, {
       status: 'success',
       progress: 100,
       link: directLink,
-      completedAt: Date.now()
+      removeAt: Date.now() + SUCCESS_DISPLAY_MS
     });
-    scheduleRenderQueue();
+    setTimeout(removeCompletedUpload, SUCCESS_DISPLAY_MS, item);
+    scheduleRenderQueue(item);
 
     uploadHistory.unshift({
-      filename: response.filename || queueItem.file.name,
+      filename: response.filename || item.name,
       link: directLink,
-      size: response.size ?? queueItem.file.size,
+      size: response.size ?? item.size,
       time: new Date().toISOString(),
       expires: response.expires_at
     });
-    uploadHistory = uploadHistory.slice(0, MAX_HISTORY_ITEMS);
+    if (uploadHistory.length > MAX_HISTORY_ITEMS) uploadHistory.length = MAX_HISTORY_ITEMS;
     saveHistory();
     scheduleRenderHistory();
-
-    setTimeout(() => {
-      const index = uploadQueue.indexOf(queueItem);
-      if (index !== -1 && queueItem.status === 'success') uploadQueue.splice(index, 1);
-      scheduleRenderQueue();
-    }, 5000);
-
   } catch (err) {
-    Object.assign(queueItem, {status: 'error', error: err.message});
-    scheduleRenderQueue();
+    Object.assign(item, {status: 'error', error: err.message});
+    scheduleRenderQueue(item);
   }
 };
 
 const processQueue = () => {
-  while (activeUploads < MAX_CONCURRENT_UPLOADS) {
-    const nextItem = uploadQueue.find(item => item.status === 'pending');
-    if (!nextItem) return;
+  for (const request of pendingUploads) {
+    if (activeUploads >= MAX_CONCURRENT_UPLOADS) return;
+    pendingUploads.delete(request);
     activeUploads++;
-    uploadFile(nextItem).finally(() => {
+    uploadFile(request).finally(() => {
       activeUploads--;
       processQueue();
     });
