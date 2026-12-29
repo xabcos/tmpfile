@@ -4,7 +4,7 @@ use super::{
 };
 use crate::error::AppError;
 use crate::models::FileMetadata;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use redis::{AsyncCommands, Client, Script, aio::ConnectionManager};
 use std::future::Future;
 use tracing::warn;
@@ -27,9 +27,9 @@ const METADATA_FIELDS: [&str; 8] = [
     "is_video_ticket",
 ];
 
-fn parse_dt_rfc3339(value: &str, field: &str) -> AppResult<DateTime<Utc>> {
-    chrono::DateTime::parse_from_rfc3339(value)
-        .map(|dt| dt.with_timezone(&Utc))
+fn parse_dt_rfc3339(value: &str, field: &str) -> AppResult<Timestamp> {
+    value
+        .parse::<Timestamp>()
         .map_err(|_| AppError::InternalServerError(format!("invalid datetime field: {field}")))
 }
 
@@ -61,18 +61,14 @@ fn parse_video_ticket_field(value: Option<&str>) -> AppResult<bool> {
     }
 }
 
-fn expiry_score(expires_at: DateTime<Utc>) -> i64 {
+fn expiry_score(expires_at: Timestamp) -> i64 {
     expires_at
-        .timestamp()
-        .saturating_add(i64::from(expires_at.timestamp_subsec_nanos() > 0))
+        .as_second()
+        .saturating_add(i64::from(expires_at.subsec_nanosecond() > 0))
 }
 
 impl RedisStore {
-    pub async fn new(addr: &str, db: i64) -> AppResult<Self> {
-        let client = Client::open(format!("redis://{addr}/{db}")).map_err(|e| {
-            AppError::InternalServerError(format!("Failed to create Redis client: {e}"))
-        })?;
-
+    pub async fn new(client: Client) -> AppResult<Self> {
         let conn_manager = ConnectionManager::new(client)
             .await
             .map_err(|e| AppError::InternalServerError(format!("Redis connection failed: {e}")))?;
@@ -143,47 +139,16 @@ return new_count
         }
     }
 
-    async fn save_once(
+    // Only reads and idempotent writes may be replayed. Download claims run once.
+    async fn query_pipeline<T: redis::FromRedisValue>(
         &self,
-        mut conn: ConnectionManager,
-        token: &str,
-        metadata: &FileMetadata,
-    ) -> redis::RedisResult<()> {
-        let key = Self::metadata_key(token);
-        let size = metadata.size.to_string();
-        let download_count = metadata.download_count.to_string();
-        let download_limit = metadata.download_limit.to_string();
-        let is_video_ticket = if metadata.is_video_ticket { "1" } else { "0" };
-        let uploaded_at = metadata.uploaded_at.to_rfc3339();
-        let expires_at = metadata.expires_at.to_rfc3339();
-
-        redis::pipe()
-            .atomic()
-            .hset_multiple(
-                &key,
-                &[
-                    ("original_name", metadata.original_name.as_str()),
-                    ("size", size.as_str()),
-                    ("extension", metadata.extension.as_str()),
-                    ("uploaded_at", uploaded_at.as_str()),
-                    ("expires_at", expires_at.as_str()),
-                    ("download_count", download_count.as_str()),
-                    ("download_limit", download_limit.as_str()),
-                    ("is_video_ticket", is_video_ticket),
-                ],
-            )
-            .zadd(
-                Self::EXPIRY_SET_KEY,
-                token,
-                expiry_score(metadata.expires_at),
-            )
-            .zadd(
-                Self::UPLOADED_SET_KEY,
-                token,
-                metadata.uploaded_at.timestamp_millis(),
-            )
-            .query_async::<()>(&mut conn)
-            .await
+        operation: &str,
+        pipe: &redis::Pipeline,
+    ) -> AppResult<T> {
+        self.redis_retry(operation, |mut conn| async move {
+            pipe.query_async(&mut conn).await
+        })
+        .await
     }
 
     fn parse_hash_metadata(
@@ -262,15 +227,12 @@ return new_count
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
-        let results: Vec<Vec<Option<String>>> = self
-            .redis_retry("metadata batch load", |mut conn| {
-                let mut pipe = redis::pipe();
-                for token in &tokens {
-                    pipe.hmget(Self::metadata_key(token), &METADATA_FIELDS);
-                }
-                async move { pipe.query_async(&mut conn).await }
-            })
-            .await?;
+        let mut pipe = redis::pipe();
+        for token in &tokens {
+            pipe.hmget(Self::metadata_key(token), &METADATA_FIELDS);
+        }
+        let results: Vec<Vec<Option<String>>> =
+            self.query_pipeline("metadata batch load", &pipe).await?;
         let mut files = Vec::with_capacity(tokens.len());
         for (token, values) in tokens.into_iter().zip(results) {
             match Self::parse_hash_metadata(&token, values) {
@@ -290,13 +252,13 @@ return new_count
             return Ok(());
         }
 
-        self.redis_retry(operation, |mut conn| {
-            let mut pipe = redis::pipe();
-            pipe.atomic()
+        self.query_pipeline(
+            operation,
+            redis::pipe()
+                .atomic()
                 .zrem(Self::EXPIRY_SET_KEY, tokens)
-                .zrem(Self::UPLOADED_SET_KEY, tokens);
-            async move { pipe.query_async::<()>(&mut conn).await }
-        })
+                .zrem(Self::UPLOADED_SET_KEY, tokens),
+        )
         .await
     }
 
@@ -309,7 +271,7 @@ return new_count
         limit: usize,
         desc: bool,
     ) -> AppResult<(Vec<StoredFile>, usize)> {
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let mut files = Vec::with_capacity(limit);
         let mut total_active = 0usize;
@@ -359,10 +321,29 @@ return new_count
 
 impl RedisStore {
     pub(super) async fn save(&self, token: &str, metadata: FileMetadata) -> AppResult<()> {
-        self.redis_retry("metadata save", |conn| {
-            self.save_once(conn, token, &metadata)
-        })
-        .await
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .cmd("HSET")
+            .arg(Self::metadata_key(token))
+            .arg(("original_name", &metadata.original_name))
+            .arg(("size", metadata.size))
+            .arg(("extension", &metadata.extension))
+            .arg(("uploaded_at", metadata.uploaded_at.to_string()))
+            .arg(("expires_at", metadata.expires_at.to_string()))
+            .arg(("download_count", metadata.download_count))
+            .arg(("download_limit", metadata.download_limit))
+            .arg(("is_video_ticket", metadata.is_video_ticket))
+            .zadd(
+                Self::EXPIRY_SET_KEY,
+                token,
+                expiry_score(metadata.expires_at),
+            )
+            .zadd(
+                Self::UPLOADED_SET_KEY,
+                token,
+                metadata.uploaded_at.as_millisecond(),
+            );
+        self.query_pipeline("metadata save", &pipe).await
     }
 
     pub(super) async fn load(&self, token: &str) -> AppResult<FileMetadata> {
@@ -397,23 +378,21 @@ impl RedisStore {
     }
 
     pub(super) async fn remove(&self, token: &str) -> AppResult<()> {
-        let key = Self::metadata_key(token);
-
-        self.redis_retry("metadata remove", |mut conn| {
-            let mut pipe = redis::pipe();
-            pipe.atomic()
-                .del(&key)
+        self.query_pipeline(
+            "metadata remove",
+            redis::pipe()
+                .atomic()
+                .del(Self::metadata_key(token))
                 .zrem(Self::EXPIRY_SET_KEY, token)
-                .zrem(Self::UPLOADED_SET_KEY, token);
-            async move { pipe.query_async::<()>(&mut conn).await }
-        })
+                .zrem(Self::UPLOADED_SET_KEY, token),
+        )
         .await
     }
 
     pub(super) async fn list_expired(&self, limit: usize) -> AppResult<Vec<StoredFile>> {
         let limit = isize::try_from(limit)
             .map_err(|_| AppError::InternalServerError("cleanup batch is too large".into()))?;
-        let now_score = Utc::now().timestamp();
+        let now_score = Timestamp::now().as_second();
 
         let tokens: Vec<String> = self
             .redis_retry("expired set range", |mut conn| async move {
@@ -438,12 +417,12 @@ impl RedisStore {
     ) -> AppResult<(Vec<StoredFile>, usize)> {
         if sort_by == FileSort::UploadedAt {
             let (uploaded_count, expiry_count): (i64, i64) = self
-                .redis_retry("index set counts", |mut conn| {
-                    let mut pipe = redis::pipe();
-                    pipe.zcard(Self::UPLOADED_SET_KEY)
-                        .zcard(Self::EXPIRY_SET_KEY);
-                    async move { pipe.query_async(&mut conn).await }
-                })
+                .query_pipeline(
+                    "index set counts",
+                    redis::pipe()
+                        .zcard(Self::UPLOADED_SET_KEY)
+                        .zcard(Self::EXPIRY_SET_KEY),
+                )
                 .await?;
 
             if uploaded_count > 0 && uploaded_count == expiry_count {
@@ -455,7 +434,7 @@ impl RedisStore {
         let mut cursor = 0u64;
         let mut all_files = Vec::new();
         let mut stale_tokens = Vec::new();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         loop {
             let (next_cursor, keys): (u64, Vec<String>) = self
@@ -510,18 +489,18 @@ impl RedisStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
     use std::sync::Arc;
+    use std::time::Duration;
 
     const VALID_TOKEN: &str = "0123456789abcdefghijklmno";
 
-    fn metadata(name: &str, expires_at: DateTime<Utc>, download_limit: i32) -> FileMetadata {
+    fn metadata(name: &str, expires_at: Timestamp, download_limit: i32) -> FileMetadata {
         FileMetadata {
             original_name: name.to_string(),
             size: 42,
             extension: "txt".to_string(),
             is_video_ticket: false,
-            uploaded_at: Utc::now(),
+            uploaded_at: Timestamp::now(),
             expires_at,
             download_count: 0,
             download_limit,
@@ -529,14 +508,25 @@ mod tests {
     }
 
     #[test]
+    fn rfc3339_offsets_and_fractional_expiry_keep_the_same_instant() {
+        let whole = parse_dt_rfc3339("2026-07-15T12:00:00+00:00", "expires_at").unwrap();
+        let later = parse_dt_rfc3339("2026-07-15T20:00:00.000000001+08:00", "expires_at").unwrap();
+        assert_eq!(whole.to_string(), "2026-07-15T12:00:00Z");
+        assert_eq!(later, whole + Duration::from_nanos(1));
+        assert_eq!(later.as_millisecond(), whole.as_millisecond());
+        assert_eq!(expiry_score(whole), whole.as_second());
+        assert_eq!(expiry_score(later), whole.as_second() + 1);
+    }
+
+    #[test]
     fn hash_metadata_parser_rejects_missing_and_invalid_fields() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let values = vec![
             Some("example.txt".to_string()),
             Some("42".to_string()),
             Some("txt".to_string()),
-            Some(now.to_rfc3339()),
-            Some((now + Duration::hours(1)).to_rfc3339()),
+            Some(now.to_string()),
+            Some((now + Duration::from_hours(1)).to_string()),
             Some("0".to_string()),
             Some("3".to_string()),
             None,
@@ -579,7 +569,9 @@ mod tests {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(0);
-        let store = Arc::new(RedisStore::new(&addr, db).await.unwrap());
+        let password = std::env::var("TEST_REDIS_PASS").ok();
+        let client = crate::config::redis_client(&addr, db, password.as_deref()).unwrap();
+        let store = Arc::new(RedisStore::new(client).await.unwrap());
         let limited_token = crate::storage::TokenGenerator::generate();
         let expiring_token = crate::storage::TokenGenerator::generate();
         let corrupt_token = crate::storage::TokenGenerator::generate();
@@ -588,7 +580,7 @@ mod tests {
         store
             .save(
                 &limited_token,
-                metadata("limited.txt", Utc::now() + Duration::hours(1), 5),
+                metadata("limited.txt", Timestamp::now() + Duration::from_hours(1), 5),
             )
             .await
             .unwrap();
@@ -629,14 +621,14 @@ mod tests {
         store
             .save(
                 &corrupt_token,
-                metadata("corrupt.txt", Utc::now() + Duration::hours(1), 0),
+                metadata("corrupt.txt", Timestamp::now() + Duration::from_hours(1), 0),
             )
             .await
             .unwrap();
         store
             .save(
                 &expired_after_corrupt,
-                metadata("expired.txt", Utc::now() - Duration::seconds(1), 0),
+                metadata("expired.txt", Timestamp::now() - Duration::from_secs(1), 0),
             )
             .await
             .unwrap();
@@ -690,7 +682,11 @@ mod tests {
         store
             .save(
                 &expiring_token,
-                metadata("expiring.txt", Utc::now() + Duration::milliseconds(300), 0),
+                metadata(
+                    "expiring.txt",
+                    Timestamp::now() + Duration::from_millis(300),
+                    0,
+                ),
             )
             .await
             .unwrap();

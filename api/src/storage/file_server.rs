@@ -10,11 +10,10 @@ use crate::error::AppError;
 use crate::models::FileMetadata;
 use axum::body::{Body, Bytes};
 use axum::extract::multipart::Field;
-use chrono::Utc;
 use futures_util::{Stream, StreamExt};
+use jiff::Timestamp;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration as StdDuration;
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::task::JoinSet;
@@ -25,10 +24,9 @@ const PARTIAL_UPLOAD_SUFFIX: &str = ".upload";
 const VIDEO_EXTENSION: &str = "mp4";
 const VIDEO_FILENAME: &str = "grok-video.mp4";
 
-#[derive(Clone)]
 pub struct FileServer {
-    pub config: Arc<ServerConfig>,
-    pub(crate) store: Arc<MetadataStore>,
+    pub config: ServerConfig,
+    pub(crate) store: MetadataStore,
 }
 
 struct PendingFile {
@@ -85,20 +83,17 @@ impl Drop for PendingFile {
 }
 
 impl FileServer {
-    pub async fn new(config: ServerConfig) -> AppResult<Self> {
-        let store = if let Some(redis_addr) = &config.redis_addr {
-            let redis_store = RedisStore::new(redis_addr, config.redis_db).await?;
-            info!("Using Redis storage backend at {}", redis_addr);
+    pub async fn new(mut config: ServerConfig) -> AppResult<Self> {
+        let store = if let Some(client) = config.redis.take() {
+            let redis_store = RedisStore::new(client).await?;
+            info!("Using Redis storage backend");
             MetadataStore::Redis(redis_store)
         } else {
             info!("Using in-memory storage backend");
             MetadataStore::Memory(MemoryStore::new())
         };
 
-        Ok(Self {
-            config: Arc::new(config),
-            store: Arc::new(store),
-        })
+        Ok(Self { config, store })
     }
 
     pub async fn initialize_storage(&self) -> AppResult<()> {
@@ -111,7 +106,7 @@ impl FileServer {
         Ok(())
     }
 
-    pub async fn startup_cleanup(&self) -> AppResult<()> {
+    pub async fn startup_cleanup(self: &Arc<Self>) -> AppResult<()> {
         info!("Starting cleanup of orphaned files...");
         let start_time = std::time::Instant::now();
         let mut cleaned_count = 0;
@@ -150,7 +145,7 @@ impl FileServer {
                         }
                     };
                     if file_type.is_file() {
-                        let server = self.clone();
+                        let server = Arc::clone(self);
                         join_set.spawn(async move { server.check_and_clean_file(file_path).await });
 
                         if join_set.len() >= STARTUP_CLEANUP_CONCURRENCY
@@ -203,7 +198,7 @@ impl FileServer {
 
         match self.store.load(token).await {
             Ok(metadata) => {
-                let now = Utc::now();
+                let now = Timestamp::now();
 
                 if self.get_file_path(token, &metadata.extension)? != path {
                     info!("Found duplicate orphaned file: {:?}", path);
@@ -338,8 +333,8 @@ impl FileServer {
             partial_file.remove().await;
             return Err(AppError::PayloadTooLarge);
         };
-        let now = Utc::now();
-        let Some(expires_at) = now.checked_add_signed(self.config.file_expiration) else {
+        let now = Timestamp::now();
+        let Ok(expires_at) = now.checked_add(self.config.file_expiration) else {
             partial_file.remove().await;
             return Err(AppError::InternalServerError(
                 "file expiration exceeds the supported calendar range".to_string(),
@@ -401,8 +396,8 @@ impl FileServer {
     /// raw PUT arrives. `is_video_ticket` makes the capability explicit instead
     /// of treating every zero-byte MP4 as publicly writable.
     pub async fn create_video_ticket(&self) -> AppResult<String> {
-        let now = Utc::now();
-        let Some(expires_at) = now.checked_add_signed(self.config.file_expiration) else {
+        let now = Timestamp::now();
+        let Ok(expires_at) = now.checked_add(self.config.file_expiration) else {
             return Err(AppError::InternalServerError(
                 "file expiration exceeds the supported calendar range".to_string(),
             ));
@@ -463,7 +458,7 @@ impl FileServer {
             // response, acknowledge the retry without replacing stored bytes.
             return Ok(metadata.size);
         }
-        if Utc::now() >= metadata.expires_at {
+        if Timestamp::now() >= metadata.expires_at {
             return Err(AppError::Gone("Video upload ticket expired".to_string()));
         }
 
@@ -513,7 +508,7 @@ impl FileServer {
                 "Video upload body cannot be empty".to_string(),
             ));
         }
-        if Utc::now() >= metadata.expires_at {
+        if Timestamp::now() >= metadata.expires_at {
             pending_file.remove().await;
             return Err(AppError::Gone("Video upload ticket expired".to_string()));
         }
@@ -552,28 +547,19 @@ impl FileServer {
         }
         self.store.remove(token).await?;
 
-        info!("Removed: {} -> {}", metadata.original_name, token);
+        info!(bytes = metadata.size, "Removed file");
         Ok(())
     }
 
     pub async fn cleanup_worker(server: Arc<Self>) {
-        let cleanup_interval = server.config.cleanup_interval.to_std().unwrap_or_else(|e| {
-            error!(
-                "Invalid cleanup interval {:?}: {}. Falling back to 60s.",
-                server.config.cleanup_interval, e
-            );
-            StdDuration::from_secs(60)
-        });
-
-        let mut interval = interval(std::cmp::max(cleanup_interval, StdDuration::from_secs(1)));
-
+        let mut interval = interval(server.config.cleanup_interval);
         loop {
             interval.tick().await;
             server.perform_cleanup().await;
         }
     }
 
-    async fn perform_cleanup(&self) {
+    async fn perform_cleanup(self: &Arc<Self>) {
         loop {
             match self.store.list_expired(CLEANUP_BATCH_SIZE).await {
                 Ok(expired_files) => {
@@ -585,7 +571,7 @@ impl FileServer {
 
                     let mut join_set = JoinSet::new();
                     for (token, metadata) in expired_files {
-                        let server = self.clone();
+                        let server = Arc::clone(self);
                         join_set.spawn(async move { server.remove_file(&token, &metadata).await });
                     }
 
@@ -714,7 +700,7 @@ fn is_image_extension(extension: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use std::time::Duration;
 
     #[test]
     fn extension_is_normalized_and_unsafe_values_are_ignored() {
@@ -753,21 +739,19 @@ mod tests {
     #[tokio::test]
     async fn startup_cleanup_removes_incomplete_and_orphaned_files() {
         let upload_dir = tempfile::tempdir().unwrap();
-        let server = FileServer::new(ServerConfig {
+        let config = ServerConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             upload_dir: upload_dir.path().to_string_lossy().into_owned(),
             max_file_size: 1024,
-            file_expiration: Duration::hours(1),
-            cleanup_interval: Duration::minutes(1),
+            file_expiration: Duration::from_hours(1),
+            cleanup_interval: Duration::from_mins(1),
             max_download_count: 0,
             image_max_download_count: 0,
             public_base_url: None,
             api_key: None,
-            redis_addr: None,
-            redis_db: 0,
-        })
-        .await
-        .unwrap();
+            redis: None,
+        };
+        let server = Arc::new(FileServer::new(config).await.unwrap());
         server.initialize_storage().await.unwrap();
 
         let partial_token = TokenGenerator::generate();
@@ -796,7 +780,7 @@ mod tests {
             .await
             .unwrap();
         fs::write(&valid_path, b"valid").await.unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         server
             .store
             .save(
@@ -807,7 +791,7 @@ mod tests {
                     extension: "txt".to_string(),
                     is_video_ticket: false,
                     uploaded_at: now,
-                    expires_at: now + Duration::hours(1),
+                    expires_at: now + Duration::from_hours(1),
                     download_count: 0,
                     download_limit: 0,
                 },

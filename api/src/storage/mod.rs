@@ -134,10 +134,11 @@ fn sort_and_paginate_files(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, TimeZone, Utc};
+    use jiff::Timestamp;
+    use std::time::Duration;
 
     fn stored_file(token: &str, name: &str, size: i64, second: i64) -> StoredFile {
-        let uploaded_at = Utc.timestamp_opt(second, 0).single().unwrap();
+        let uploaded_at = Timestamp::from_second(second).unwrap();
         (
             token.to_string(),
             FileMetadata {
@@ -146,7 +147,7 @@ mod tests {
                 extension: String::new(),
                 is_video_ticket: false,
                 uploaded_at,
-                expires_at: uploaded_at + Duration::hours(1),
+                expires_at: uploaded_at + Duration::from_hours(1),
                 download_count: 0,
                 download_limit: 0,
             },

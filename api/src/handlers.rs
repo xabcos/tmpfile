@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::IntoResponse,
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use std::{fmt::Write as _, sync::Arc};
 use tokio::fs::File;
 use tokio_util::io::ReaderStream;
@@ -146,18 +146,17 @@ fn is_inline_content_type(content_type: &str) -> bool {
 }
 
 fn content_disposition(disposition: &str, filename: &str) -> HeaderValue {
-    let fallback: String = filename
-        .chars()
-        .map(|character| {
-            if character.is_ascii_graphic() && !matches!(character, '"' | '\\') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect();
-
-    let mut encoded = String::with_capacity(filename.len());
+    let mut value = String::with_capacity(disposition.len() + 2 * filename.len() + 32);
+    value.push_str(disposition);
+    value.push_str("; filename=\"");
+    value.extend(filename.chars().map(|c| {
+        if c.is_ascii_graphic() && !matches!(c, '"' | '\\') {
+            c
+        } else {
+            '_'
+        }
+    }));
+    value.push_str("\"; filename*=UTF-8''");
     for byte in filename.bytes() {
         if byte.is_ascii_alphanumeric()
             || matches!(
@@ -165,16 +164,13 @@ fn content_disposition(disposition: &str, filename: &str) -> HeaderValue {
                 b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
             )
         {
-            encoded.push(char::from(byte));
+            value.push(char::from(byte));
         } else {
-            let _ = write!(&mut encoded, "%{byte:02X}");
+            let _ = write!(&mut value, "%{byte:02X}");
         }
     }
 
-    HeaderValue::from_str(&format!(
-        "{disposition}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
-    ))
-    .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+    HeaderValue::try_from(value).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
 }
 
 fn schedule_file_removal(
@@ -217,10 +213,7 @@ pub async fn handle_upload(
             let base_url = request_base_url(&headers, server.config.public_base_url.as_deref());
             let limit = (metadata.download_limit > 0).then_some(metadata.download_limit);
 
-            info!(
-                "Uploaded: {} ({} bytes) -> {}",
-                metadata.original_name, metadata.size, token
-            );
+            info!(bytes = metadata.size, "Uploaded file");
 
             return Ok(Json(UploadResponse {
                 direct_link: download_url(&base_url, &token, &metadata.extension),
@@ -290,7 +283,7 @@ pub async fn handle_download(
 
     let metadata = server.store.load(token).await?;
 
-    if Utc::now() >= metadata.expires_at {
+    if Timestamp::now() >= metadata.expires_at {
         return Err(AppError::Gone("File expired".to_string()));
     }
     if metadata.is_video_ticket && metadata.size == 0 {
@@ -346,25 +339,19 @@ pub async fn handle_download(
     };
 
     info!(
-        "Download: {} -> {} ({}/{})",
-        metadata.original_name,
-        token,
-        new_count,
-        if metadata.download_limit > 0 {
-            metadata.download_limit.to_string()
-        } else {
-            "unlimited".to_string()
-        }
+        bytes = metadata.size,
+        count = new_count,
+        limit = metadata.download_limit,
+        "Download started"
     );
 
+    let capacity = metadata.size.clamp(4 * 1024, FILE_READ_BUFFER_SIZE as i64) as usize;
     if metadata.download_limit > 0 && new_count >= metadata.download_limit {
         schedule_file_removal(server, token.to_string(), metadata);
     }
 
-    let stream = ReaderStream::with_capacity(file, FILE_READ_BUFFER_SIZE);
-    let body = Body::from_stream(stream);
-
-    Ok((headers, body))
+    let stream = ReaderStream::with_capacity(file, capacity);
+    Ok((headers, Body::from_stream(stream)))
 }
 
 pub async fn handle_list_files(

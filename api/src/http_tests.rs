@@ -3,8 +3,8 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, Response, StatusCode, header},
 };
-use chrono::Duration;
 use serde_json::Value;
+use std::time::Duration;
 use std::{fs, path::Path};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -21,14 +21,13 @@ fn test_config(upload_dir: &Path, max_file_size: u64, api_key: Option<&str>) -> 
         listen_addr: "127.0.0.1:0".to_string(),
         upload_dir: upload_dir.to_string_lossy().into_owned(),
         max_file_size,
-        file_expiration: Duration::minutes(90),
-        cleanup_interval: Duration::minutes(5),
+        file_expiration: Duration::from_mins(90),
+        cleanup_interval: Duration::from_mins(5),
         max_download_count: 0,
         image_max_download_count: 0,
         public_base_url: Some("https://files.example.test".to_string()),
         api_key: api_key.map(str::to_string),
-        redis_addr: None,
-        redis_db: 0,
+        redis: None,
     }
 }
 
@@ -227,6 +226,35 @@ async fn upload_download_and_list_cover_the_http_contract_and_boundaries() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn downloads_preserve_bytes_across_read_buffer_boundaries() {
+    let max = config::FILE_READ_BUFFER_SIZE;
+    let (app, _server, _dir) = test_app((2 * max + 1) as u64, None).await;
+    for size in [0, 1, 4095, 4096, 4097, max - 1, max, max + 1, 2 * max + 1] {
+        let data: Vec<_> = (0..size).map(|n| (n % 251) as u8).collect();
+        let upload = app
+            .clone()
+            .oneshot(upload_request("测试 1%.txt", &data, None))
+            .await
+            .unwrap();
+        assert_eq!(upload.status(), StatusCode::OK);
+        let result = response_json(upload).await;
+        let uri = result["direct_link"].as_str().unwrap();
+        let response = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], size.to_string());
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"___1%.txt\"; filename*=UTF-8''%E6%B5%8B%E8%AF%95%201%25.txt"
+        );
+        assert_eq!(to_bytes(response.into_body(), size).await.unwrap(), data);
+    }
 }
 
 #[tokio::test]

@@ -1,12 +1,5 @@
-use chrono::{DateTime, Utc};
-use serde::{Serialize, Serializer};
-
-fn serialize_datetime<S>(value: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    serializer.serialize_str(&value.to_rfc3339())
-}
+use jiff::Timestamp;
+use serde::Serialize;
 
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
@@ -17,8 +10,8 @@ pub struct FileMetadata {
     /// A zero-byte regular file must never become writable through the public
     /// video PUT route.
     pub is_video_ticket: bool,
-    pub uploaded_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub uploaded_at: Timestamp,
+    pub expires_at: Timestamp,
     pub download_count: i32,
     pub download_limit: i32,
 }
@@ -29,8 +22,7 @@ pub struct UploadResponse {
     pub filename: String,
     pub size: i64,
     pub token: String,
-    #[serde(serialize_with = "serialize_datetime")]
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     pub expires_in: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_downloads: Option<i32>,
@@ -50,10 +42,8 @@ pub struct FileItem {
     pub token: String,
     pub filename: String,
     pub size: i64,
-    #[serde(serialize_with = "serialize_datetime")]
-    pub uploaded_at: DateTime<Utc>,
-    #[serde(serialize_with = "serialize_datetime")]
-    pub expires_at: DateTime<Utc>,
+    pub uploaded_at: Timestamp,
+    pub expires_at: Timestamp,
     pub download_count: i32,
     pub download_link: String,
 }

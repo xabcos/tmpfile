@@ -131,13 +131,14 @@ All API configuration is provided through environment variables:
 | `LISTEN_ADDR` | `0.0.0.0:8080` | API listen address |
 | `UPLOAD_DIR` | `./uploads` | File storage directory |
 | `MAX_FILE_SIZE` | `268435456` | Maximum file content size in bytes |
-| `FILE_EXPIRATION` | `36h` | File lifetime (`s`, `m`, `h`, or `d`) |
+| `FILE_EXPIRATION` | `36h` | Positive lifetime in seconds or with a suffix (`s`, `m`, `h`, `d`). The expiration date must fit within year 9999. |
 | `CLEANUP_INTERVAL` | half the lifetime | Cleanup cadence, clamped to the lifetime |
 | `MAX_DOWNLOAD_COUNT` | `0` | General download limit; `0` is unlimited |
 | `IMAGE_MAX_DOWNLOAD_COUNT` | `0` | Image-specific limit; `0` is unlimited |
 | `PUBLIC_BASE_URL` | request-derived | Public API base used in returned links |
 | `API_KEY` | empty | Optional Bearer key for uploads; also enables `/list` |
 | `REDIS_ADDR` | empty | Optional Redis endpoint, for example `redis:6379` |
+| `REDIS_PASS` | empty | Optional literal password. A nonempty value overrides a password in `REDIS_ADDR`. Preserve spaces and do not URL-encode it. |
 | `REDIS_DB` | `0` | Non-negative Redis database number |
 | `RUST_LOG` | `info` | API log filter |
 
@@ -177,14 +178,17 @@ The response contains:
 ```
 
 Finite limits also add `max_downloads` and `remaining_downloads`.
+The API returns RFC 3339 timestamps in UTC with a `Z` suffix and optional fractional seconds.
+Redis timestamps with an explicit UTC offset are accepted as well.
 
 ### `GET|HEAD /files/{token}[.{extension}]`
 
 Downloads the file. `HEAD` returns the metadata headers without a body.
 
 Download responses use `Cache-Control: public, max-age=31536000, immutable`.
-Each token URL identifies one immutable file, so browsers and CDNs can reuse the
-response without another round trip.
+Each token URL identifies one immutable file. Expiration and download counts
+apply at the origin. A browser or CDN can serve a cached copy without contacting
+the API, including after the origin has removed the file.
 
 ### `POST /video-output/tickets`
 
@@ -248,12 +252,20 @@ make release-check
 
 `make release-check` also runs `cargo audit` and the live Nginx check, so
 `cargo-audit`, Nginx, curl, and Python 3 must be installed.
-The ignored Redis contract test requires an isolated Redis database:
+The ignored Redis contract test requires an isolated Redis database. Set
+`TEST_REDIS_PASS` if the test instance requires a password.
 
 ```bash
 cd api
 TEST_REDIS_ADDR=127.0.0.1:6379 TEST_REDIS_DB=15 \
   cargo +stable test --locked redis_store_contract -- --ignored
+```
+
+With the local `with-test-db` helper, run the whole suite including the Redis
+contract in an isolated database from `api/`.
+
+```bash
+with-test-db cargo test --locked --all-targets --all-features -- --include-ignored
 ```
 
 GitHub Actions separates API, Pages, and Nginx-only changes. API changes run the

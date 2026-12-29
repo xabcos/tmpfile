@@ -2,7 +2,7 @@ use super::{AppResult, DownloadClaim, FileSort, StoredFile, sort_and_paginate_fi
 use crate::config::MEMORY_SHARD_COUNT;
 use crate::error::AppError;
 use crate::models::FileMetadata;
-use chrono::Utc;
+use jiff::Timestamp;
 use std::collections::HashMap;
 use tokio::sync::RwLock;
 
@@ -87,7 +87,7 @@ impl MemoryStore {
         }
 
         let mut expired = Vec::new();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         for shard in &self.shards {
             let guard = shard.read().await;
@@ -112,7 +112,7 @@ impl MemoryStore {
         desc: bool,
     ) -> AppResult<(Vec<StoredFile>, usize)> {
         let mut all_files = Vec::new();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         for shard in &self.shards {
             let guard = shard.read().await;
@@ -132,16 +132,16 @@ impl MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
     use std::sync::Arc;
+    use std::time::Duration;
 
-    fn metadata(expires_at: chrono::DateTime<Utc>, download_limit: i32) -> FileMetadata {
+    fn metadata(expires_at: Timestamp, download_limit: i32) -> FileMetadata {
         FileMetadata {
             original_name: "example.txt".to_string(),
             size: 7,
             extension: "txt".to_string(),
             is_video_ticket: false,
-            uploaded_at: Utc::now(),
+            uploaded_at: Timestamp::now(),
             expires_at,
             download_count: 0,
             download_limit,
@@ -151,7 +151,7 @@ mod tests {
     #[tokio::test]
     async fn save_preserves_expiration_and_expired_items_stay_paired() {
         let store = MemoryStore::new();
-        let expires_at = Utc::now() - Duration::seconds(1);
+        let expires_at = Timestamp::now() - Duration::from_secs(1);
         store
             .save("expired", metadata(expires_at, 0))
             .await
@@ -169,7 +169,10 @@ mod tests {
     async fn concurrent_download_claims_never_exceed_the_limit() {
         let store = Arc::new(MemoryStore::new());
         store
-            .save("limited", metadata(Utc::now() + Duration::hours(1), 10))
+            .save(
+                "limited",
+                metadata(Timestamp::now() + Duration::from_hours(1), 10),
+            )
             .await
             .unwrap();
 
